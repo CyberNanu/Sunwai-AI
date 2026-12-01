@@ -12,10 +12,11 @@ from typing import Optional
 
 import numpy as np
 import pandas as pd
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 import ai_engine as ai
 import config
+import security as sec
 from llm import OfflineProvider, RootCauseOut, get_provider
 from models import (AuditLog, Complaint, ComplaintEmbedding, ComplaintHistory, Department,
                     ModelPrediction, Recommendation, RootCauseReport, User)
@@ -30,7 +31,20 @@ class RegisterIn(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
     name: str = Field(min_length=2, max_length=80)
     email: str = Field(pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-    password: str = Field(min_length=6, max_length=128)
+    password: str = Field(min_length=8, max_length=128)
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _clean_name(cls, value):
+        return sec.clean_text(value, 80)
+
+    @field_validator("password")
+    @classmethod
+    def _strong_password(cls, value):
+        issues = sec.password_issues(value)
+        if issues:
+            raise ValueError("Password: " + ", ".join(issues))
+        return value
 
 
 class ComplaintIn(BaseModel):
@@ -39,6 +53,11 @@ class ComplaintIn(BaseModel):
     description: str = Field(min_length=15, max_length=2000)
     department_id: int
     location: str = Field(min_length=2, max_length=100)
+
+    @field_validator("title", "description", "location", mode="before")
+    @classmethod
+    def _clean_text(cls, value):
+        return sec.clean_text(value, 2000)
 
 
 # --------------------------------------------------------------------------- auth & audit
@@ -53,11 +72,28 @@ def verify_password(pw: str, stored: str) -> bool:
     return hmac.compare_digest(hash_password(pw, bytes.fromhex(salt_hex)), stored)
 
 
+def _actor(db, user_id, *roles):
+    """Require an active user with one of the specified roles."""
+    user = db.get(User, user_id) if user_id else None
+    if not user or not user.active or user.role not in roles:
+        raise PermissionError("You do not have permission to do this.")
+    return user
+
+
 def audit(db, user_id, action, details=""):
     db.add(AuditLog(user_id=user_id, action=action, details=details))
 
 
-def create_user(db, name, email, password, role="citizen", department_id=None):
+def create_user(db, name, email, password, role="citizen", department_id=None, actor_id=None):
+    """Public sign-up creates citizens only; privileged accounts require an admin."""
+    if role not in ("citizen", "officer", "admin"):
+        raise ValueError("Invalid role.")
+    if role != "citizen":
+        _actor(db, actor_id, "admin")
+    return _create_user(db, name, email, password, role, department_id)
+
+
+def _create_user(db, name, email, password, role="citizen", department_id=None):
     data = RegisterIn(name=name, email=email.lower(), password=password)
     if db.query(User).filter(User.email == data.email).first():
         raise ValueError("Email already registered.")
@@ -69,11 +105,22 @@ def create_user(db, name, email, password, role="citizen", department_id=None):
     return u
 
 
+_DUMMY_HASH = hash_password("DummyPassword123")
+
+
 def authenticate(db, email, password):
-    u = db.query(User).filter(User.email == email.strip().lower(), User.active.is_(True)).first()
-    if u and verify_password(password, u.password_hash):
+    email = sec.clean_text(email, 120).lower()
+    wait = sec.LIMITER.locked_for(email)
+    if wait:
+        raise PermissionError(f"Too many failed attempts. Try again in {wait} seconds.")
+    u = db.query(User).filter(User.email == email, User.active.is_(True)).first()
+    ok = verify_password(password, u.password_hash if u else _DUMMY_HASH)
+    if u and ok:
+        sec.LIMITER.reset(email)
         audit(db, u.id, "login")
         return {"id": u.id, "name": u.name, "role": u.role, "department_id": u.department_id}
+    sec.LIMITER.fail(email)
+    audit(db, None, "login_failed", email[:80])
     return None
 
 
@@ -83,12 +130,13 @@ def seed_defaults(db):
             db.add(Department(name=n))
         db.flush()
     if db.query(User).count() == 0:
-        create_user(db, "Administrator", "admin@grievanceiq.local", "Admin@123", "admin")
-        create_user(db, "Demo Student", "student@grievanceiq.local", "Student@123", "citizen")
+        _create_user(db, "Administrator", "admin@grievanceiq.local",
+                     os.getenv("ADMIN_PASSWORD", "Admin@123"), "admin")
+        _create_user(db, "Demo Student", "student@grievanceiq.local", "Student@123", "citizen")
         for d in db.query(Department).all():
             slug = re.sub(r"[^a-z]", "", d.name.split()[0].lower())
-            create_user(db, f"{d.name} Officer", f"officer.{slug}@grievanceiq.local",
-                        "Officer@123", "officer", d.id)
+            _create_user(db, f"{d.name} Officer", f"officer.{slug}@grievanceiq.local",
+                         "Officer@123", "officer", d.id)
 
 
 # --------------------------------------------------------------------------- embeddings & duplicates
@@ -120,6 +168,7 @@ def similar_for_complaint(db, complaint_id, top_k=5):
 
 
 def set_duplicate_decision(db, complaint_id, user_id, confirmed: bool):
+    _actor(db, user_id, "admin")
     c = db.get(Complaint, complaint_id)
     c.duplicate_status = "Confirmed" if confirmed else "Rejected"
     audit(db, user_id, "duplicate_" + ("confirmed" if confirmed else "rejected"),
@@ -128,6 +177,7 @@ def set_duplicate_decision(db, complaint_id, user_id, confirmed: bool):
 
 # --------------------------------------------------------------------------- complaints
 def submit_complaint(db, user_id, data: ComplaintIn, image_bytes=None, image_name=None, created_at=None):
+    _actor(db, user_id, "citizen")
     text = f"{data.title}. {data.description}"
     category, conf = ai.classify(text)
     sig = ai.analyze_signals(text)
@@ -136,10 +186,10 @@ def submit_complaint(db, user_id, data: ComplaintIn, image_bytes=None, image_nam
 
     image_path = None
     if image_bytes:
-        ext = os.path.splitext(image_name or "")[1].lower() or ".png"
+        safe_bytes, ext = sec.validate_image(image_bytes)
         image_path = str(config.UPLOAD_DIR / f"{uuid.uuid4().hex}{ext}")
         with open(image_path, "wb") as fh:
-            fh.write(image_bytes)
+            fh.write(safe_bytes)
 
     officer = (db.query(User).filter(User.role == "officer", User.department_id == data.department_id,
                                      User.active.is_(True)).first())
@@ -166,7 +216,14 @@ def submit_complaint(db, user_id, data: ComplaintIn, image_bytes=None, image_nam
 
 
 def update_complaint(db, complaint_id, user_id, new_status, notes=None, findings=None):
+    actor = _actor(db, user_id, "officer", "admin")
     c = db.get(Complaint, complaint_id)
+    if actor.role == "officer" and c.department_id != actor.department_id:
+        raise PermissionError("This complaint belongs to another department.")
+    if new_status not in config.STATUSES:
+        raise ValueError("Invalid status.")
+    notes = sec.clean_text(notes, 2000) or None
+    findings = sec.clean_text(findings, 2000) or None
     old = c.status
     c.status = new_status
     if notes:
@@ -289,6 +346,7 @@ def hotspots_df(db, days=90, department_id=None) -> pd.DataFrame:
 
 # --------------------------------------------------------------------------- root-cause reports
 def generate_reports(db, user_id, days=60, max_reports=5):
+    _actor(db, user_id, "officer", "admin")
     since = now() - timedelta(days=days)
     existing = {tuple(sorted(json.loads(r.complaint_ids))) for r in db.query(RootCauseReport).all()}
     provider, made, errors = get_provider(), 0, []
@@ -334,7 +392,11 @@ def generate_reports(db, user_id, days=60, max_reports=5):
 
 
 def review_report(db, report_id, user_id, verified: bool, note=""):
+    actor = _actor(db, user_id, "officer", "admin")
+    note = sec.clean_text(note, 1000)
     r = db.get(RootCauseReport, report_id)
+    if actor.role == "officer" and r.department_id != actor.department_id:
+        raise PermissionError("This report belongs to another department.")
     r.status, r.reviewed_by, r.review_note = ("Verified" if verified else "Rejected"), user_id, note
     audit(db, user_id, "report_reviewed", f"#{report_id} {r.status}")
 
@@ -354,6 +416,7 @@ def _add_rec(db, dept_id, location, category, action, source, report_id=None):
 
 def generate_recommendations(db, user_id):
     """Rule-based: 2+ complaints of one category at one place in 30 days -> preventive action."""
+    _actor(db, user_id, "officer", "admin")
     since, made = now() - timedelta(days=30), 0
     groups = {}
     for c in db.query(Complaint).filter(Complaint.created_at >= since).all():
@@ -368,7 +431,10 @@ def generate_recommendations(db, user_id):
 
 
 def recommend_from_report(db, report_id, user_id):
+    actor = _actor(db, user_id, "officer", "admin")
     r = db.get(RootCauseReport, report_id)
+    if actor.role == "officer" and r.department_id != actor.department_id:
+        raise PermissionError("This report belongs to another department.")
     if r.status != "Verified":
         raise ValueError("Verify the report before turning it into an action.")
     data = json.loads(r.report_json)
@@ -377,7 +443,13 @@ def recommend_from_report(db, report_id, user_id):
 
 
 def update_recommendation(db, rec_id, user_id, status=None, assigned_to=None, note=None):
+    actor = _actor(db, user_id, "officer", "admin")
+    if status and status not in ("Proposed", "Accepted", "Rejected", "Completed"):
+        raise ValueError("Invalid status.")
     r = db.get(Recommendation, rec_id)
+    if actor.role == "officer" and r.department_id != actor.department_id:
+        raise PermissionError("This recommendation belongs to another department.")
+    note = sec.clean_text(note, 1000) or None
     if status:
         r.status = status
     if assigned_to is not None:
@@ -410,6 +482,7 @@ _DEMO = [
 
 
 def load_demo_data(db, user_id, n=60, seed=7):
+    _actor(db, user_id, "admin")
     rnd = random.Random(seed)
     student = db.query(User).filter(User.role == "citizen").first()
     depts = {d.name: d.id for d in db.query(Department).all()}

@@ -2,6 +2,7 @@
 import html
 import json
 import os
+import time
 
 import pandas as pd
 import plotly.express as px
@@ -10,6 +11,7 @@ from pydantic import ValidationError
 
 import ai_engine as ai
 import config
+import security as sec
 import services as svc
 from llm import get_provider
 from models import (AuditLog, Complaint, Department, ModelPrediction, Recommendation,
@@ -34,6 +36,9 @@ CSS = """
 .b-red{background:#4a1620;color:#f87171}.b-blue{background:#12305f;color:#60a5fa}.b-grey{background:#232c4a;color:#a5b4d8}
 .gq-box{background:#0f1a3c;border:1px solid #223468;border-radius:10px;padding:12px 14px;margin-bottom:8px}
 h1,h2,h3{color:#fff}
+.gq-sub,.gq-tag{color:#a9bbe8}
+:focus-visible{outline:3px solid #93c5fd!important;outline-offset:2px}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style>
 """
 BADGES = {"Low": "b-green", "Medium": "b-amber", "High": "b-red", "Resolved": "b-green", "Closed": "b-grey",
@@ -70,6 +75,13 @@ def me():
     return st.session_state["user"]
 
 
+def guard(*roles):
+    """Server-side page guard (in addition to hiding links in the sidebar)."""
+    if me()["role"] not in roles:
+        st.error("You do not have access to this page.")
+        st.stop()
+
+
 def dept_scope():
     """Officers only see their own department; admins see everything."""
     return me()["department_id"] if me()["role"] == "officer" else None
@@ -88,12 +100,18 @@ def login_screen():
                 email = st.text_input("Email")
                 pw = st.text_input("Password", type="password")
                 if st.form_submit_button("Login", use_container_width=True):
-                    with session_scope() as db:
-                        user = svc.authenticate(db, email, pw)
-                    if user:
-                        st.session_state["user"] = user
-                        st.rerun()
-                    st.error("Invalid credentials.")
+                    try:
+                        with session_scope() as db:
+                            user = svc.authenticate(db, email, pw)
+                    except PermissionError as e:       # too many failed attempts
+                        st.error(str(e))
+                        user = None
+                    else:
+                        if user:
+                            st.session_state["user"] = user
+                            st.session_state["last_active"] = time.time()
+                            st.rerun()
+                        st.error("Invalid email or password.")
             st.caption("Demo: admin@grievanceiq.local / Admin@123 · student@grievanceiq.local / Student@123 · "
                        "officer.electrical@grievanceiq.local / Officer@123")
         with t2:
@@ -107,7 +125,8 @@ def login_screen():
                             svc.create_user(db, name, email, pw, "citizen")
                         st.success("Account created. Please log in.")
                     except (ValidationError, ValueError) as e:
-                        st.error("Please check your details." if isinstance(e, ValidationError) else str(e))
+                        st.error("Check your details. The password needs 8+ characters with upper and lower case letters and a number."
+                                 if isinstance(e, ValidationError) else str(e))
 
 
 # =========================================================================== citizen pages
@@ -121,7 +140,8 @@ def page_submit():
         c1, c2 = st.columns(2)
         dept = c1.selectbox("Department", list(depts))
         loc = c2.text_input("Location", placeholder="e.g. Hostel Block A")
-        img = st.file_uploader("Supporting image (optional)", type=["png", "jpg", "jpeg"])
+        img = st.file_uploader("Supporting image (optional)", type=["png", "jpg", "jpeg"],
+                               help="PNG or JPEG, up to 3 MB")
         go = st.form_submit_button("Submit complaint", use_container_width=True)
     if go:
         try:
@@ -129,10 +149,14 @@ def page_submit():
         except ValidationError:
             st.error("Title needs 5+ characters, description 15+, and location is required.")
             return
-        with st.spinner("Analysing complaint..."):
-            with session_scope() as db:
-                res = svc.submit_complaint(db, me()["id"], data, img.getvalue() if img else None,
-                                           img.name if img else None)
+        try:
+            with st.spinner("Analysing complaint..."):
+                with session_scope() as db:
+                    res = svc.submit_complaint(db, me()["id"], data, img.getvalue() if img else None,
+                                               img.name if img else None)
+        except ValueError as e:      # e.g. invalid or oversized image
+            st.error(str(e))
+            return
         st.success(f"Complaint #{res['id']} registered.")
         c1, c2, c3 = st.columns(3)
         c1.markdown(f"**Category:** {res['category']}")
@@ -158,6 +182,9 @@ def page_mine():
                        f"{df.loc[df.id == i, 'title'].iloc[0]}")
     with session_scope() as db:
         c = db.get(Complaint, cid)
+        if c.user_id != me()["id"]:          # ownership check (prevents viewing others' complaints)
+            st.error("You do not have access to this complaint.")
+            return
         st.markdown(f"**Status:** {badge(c.status)}", unsafe_allow_html=True)
         for h in c.history:
             st.markdown(f"<div class='gq-box'>{h.created_at:%d %b %Y %H:%M} · "
@@ -166,7 +193,7 @@ def page_mine():
         if c.resolution_notes:
             st.success(f"Resolution: {c.resolution_notes}")
         if c.image_path and os.path.exists(c.image_path):
-            st.image(c.image_path, width=300)
+            st.image(c.image_path, width=300, caption=f"Photo attached to complaint #{c.id}")
 
 
 # =========================================================================== dashboard
@@ -202,6 +229,15 @@ def page_dashboard():
     perf = df.groupby("department").agg(avg_hours=("res_hours", "mean"), total=("id", "count")).reset_index()
     d.plotly_chart(style(px.bar(perf, x="department", y="avg_hours", title="Avg resolution time (hours) by department",
                                 color="total", color_continuous_scale="Blues")), use_container_width=True)
+    with st.expander("Text alternative for the charts"):
+        st.write("Complaints by category")
+        st.dataframe(cat, hide_index=True)
+        st.write("Status distribution")
+        st.dataframe(df.status.value_counts().reset_index(), hide_index=True)
+        st.write("Weekly trend")
+        st.dataframe(trend, hide_index=True)
+        st.write("Average resolution hours by department")
+        st.dataframe(perf, hide_index=True)
     if not hot.empty:
         top = hot.head(8)
         fig = px.bar(top, x="risk_score", y="location", orientation="h", color="level",
@@ -241,7 +277,7 @@ def page_cases():
             st.markdown(f"{badge(c.status)} {badge(c.priority)} &nbsp; 📍 {html.escape(c.location)} · "
                         f"🏢 {html.escape(c.department.name)}", unsafe_allow_html=True)
             if c.image_path and os.path.exists(c.image_path):
-                st.image(c.image_path, width=280)
+                st.image(c.image_path, width=280, caption=f"Photo attached to complaint #{c.id}")
         with right:
             st.markdown("**AI analysis** (assistive signals only)")
             st.markdown(f"- Category: **{c.category}** ({c.category_confidence:.0%} confidence)\n"
@@ -270,6 +306,7 @@ def page_cases():
 
 # =========================================================================== duplicates (admin)
 def page_duplicates():
+    guard("admin")
     st.title("🔁 Duplicate Review")
     st.caption("The system only *suggests* matches. Confirming links the complaints for analysis; "
                "nothing is merged or deleted.")
@@ -423,6 +460,7 @@ def page_risk():
 
 # =========================================================================== admin
 def page_admin():
+    guard("admin")
     st.title("👥 Users & Departments")
     with session_scope() as db:
         depts = {d.id: d.name for d in db.query(Department).order_by(Department.name).all()}
@@ -437,7 +475,7 @@ def page_admin():
             dep = st.selectbox("Department (officers)", list(depts), format_func=lambda i: depts[i])
             if st.form_submit_button("Create user"):
                 try:
-                    svc.create_user(db, n, e, p, role, dep if role == "officer" else None)
+                    svc.create_user(db, n, e, p, role, dep if role == "officer" else None, actor_id=me()["id"])
                     st.success("User created.")
                 except (ValidationError, ValueError) as ex:
                     st.error("Invalid details." if isinstance(ex, ValidationError) else str(ex))
@@ -465,6 +503,7 @@ def page_admin():
 
 
 def page_audit():
+    guard("admin")
     st.title("🧾 Audit Log")
     with session_scope() as db:
         rows = db.query(AuditLog).order_by(AuditLog.id.desc()).limit(300).all()
@@ -484,6 +523,12 @@ PAGES = {
 
 bootstrap()
 st.markdown(CSS, unsafe_allow_html=True)
+if "user" in st.session_state:                       # auto-logout after inactivity
+    if time.time() - st.session_state.get("last_active", 0) > sec.SESSION_TIMEOUT:
+        st.session_state.clear()
+        st.warning("You were signed out after 30 minutes of inactivity. Please log in again.")
+    else:
+        st.session_state["last_active"] = time.time()
 if "user" not in st.session_state:
     login_screen()
     st.stop()
@@ -499,4 +544,7 @@ with st.sidebar:
         st.session_state.clear()
         st.rerun()
 
-PAGES[me()["role"]][choice]()
+try:
+    PAGES[me()["role"]][choice]()
+except PermissionError as e:
+    st.error(str(e))
