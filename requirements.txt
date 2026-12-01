@@ -1,0 +1,11 @@
+streamlit>=1.37
+sqlalchemy>=2.0
+pandas
+numpy
+plotly
+scikit-learn
+sentence-transformers
+google-genai
+python-dotenv
+pydantic>=2.0
+pillow
